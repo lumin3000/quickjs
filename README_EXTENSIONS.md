@@ -1,3 +1,5 @@
+> Historical document for the retired Tina runtime. Current runtime is QuickJS-NG with internal continuations (quickjs-co.inc / quickjs-co-c.inc). The former Tina and stackful C sources have been removed.
+
 # QuickJS 扩展模块
 
 这个目录包含了为 QuickJS 开发的通用扩展，补充 QuickJS 缺失的功能。
