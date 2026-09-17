@@ -1,28 +1,24 @@
-# QuickJS (jtask fork)
+# ⚡️ QuickJS - A mighty JavaScript engine
 
-This directory contains QuickJS plus the integration shims used by jtask.
+## Overview
 
-## Files
+QuickJS is a small and embeddable JavaScript engine. It aims to support the latest
+[ECMAScript] specification.
 
-| File | Purpose |
-|------|---------|
-| `quickjs.c` / `quickjs.h` | Upstream QuickJS interpreter |
-| `quickjs-libc.c` / `quickjs-libc.h` | Upstream QuickJS libc helpers |
-| `quickjs_searchpath.c` / `quickjs_searchpath.h` | Module resolution helper used by jtask |
-| `quickjs_stackful_mini.c` / `quickjs_stackful_mini.h` | Stackful coroutine layer (Tina backend, used by jtask) |
-| `quickjs_stackful.c` / `quickjs_stackful.h` | Earlier ucontext-based stackful prototype (kept for reference, not built) |
-| `tina.h` | Tina coroutine library header |
+This project is a _fork_ of the [original QuickJS project] by Fabrice Bellard and Charlie Gordon, after it went dormant, with the intent of reigniting its development.
 
-## Build
+## Getting started
 
-QuickJS is built as part of the jtask build (see `external/jtask/Makefile`). The
-sources currently compiled are listed in jtask's `QUICKJS_SRCS` variable.
+Head over to the [project website] for instructions on how to get started and more
+documentation.
 
-## Coroutines
+## Authors
 
-jtask uses the stackful coroutine API exposed by `quickjs_stackful_mini.h`
-(`stackful_open` / `stackful_resume` / `stackful_yield` / ...). The current
-backend is Tina; a future Lua-VM-based backend is planned for wasm.
+[@bnoordhuis], [@saghul], and many more [contributors].
 
-A previous Generator-based coroutine layer (`quickjs_coroutine.c`) was removed
-on 2026-04-29 — it had been registered but was not actually used by jtask.
+[ECMAScript]: https://tc39.es/ecma262/
+[original QuickJS project]: https://bellard.org/quickjs
+[@bnoordhuis]: https://github.com/bnoordhuis
+[@saghul]: https://github.com/saghul
+[contributors]: https://github.com/quickjs-ng/quickjs/graphs/contributors
+[project website]: https://quickjs-ng.github.io/quickjs/
