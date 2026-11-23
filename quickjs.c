@@ -40735,7 +40735,7 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
     uint8_t v8, type;
     JSString *p;
     uint32_t h;
-    int i;
+    uint32_t i;
     JSAtom atom;
 
     if (bc_get_u8(s, &v8))
@@ -40800,7 +40800,7 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
 
 static void bc_reader_free(BCReaderState *s)
 {
-    int i;
+    uint32_t i;
     if (s->idx_to_atom) {
         for(i = 0; i < s->idx_to_atom_count; i++) {
             JS_FreeAtom(s->ctx, s->idx_to_atom[i]);
