@@ -91,6 +91,34 @@
 
 #define check_dump_flag(rt, flag)  ((rt->dump_flags & (flag +0)) == (flag +0))
 
+/* Arc instruction fusion.
+
+   ARC_QJS_FUSION_MASK selects, at compile time, which runs of adjacent
+   instructions the interpreter executes as one step. A rule whose bit is
+   clear leaves no code behind. The bytecode is never rewritten, so a jump
+   into the middle of a run, serialized code and every slow path still see
+   the original instructions.
+
+     1  get_loc0..3 / get_loc8 / get_loc_check + get_field
+            read an own data field of the object held by a local
+     2  lt / lte / gt / gte / eq / neq / strict_eq / strict_neq + if_false8
+            branch on a comparison of two int32 values
+     4  get_loc_check i + post_inc + put_loc_check i + drop
+            i++ on an int32 local whose old value is discarded
+
+   A lookahead reads only bytes the unfused interpreter also reads on the
+   same path: the next opcode is the next dispatch, and operand bytes are
+   read only after their opcode matched. A failed check changes nothing. */
+#ifndef ARC_QJS_FUSION_MASK
+#define ARC_QJS_FUSION_MASK 0
+#endif
+#define ARC_QJS_FUSE_FIELD  1
+#define ARC_QJS_FUSE_BRANCH 2
+#define ARC_QJS_FUSE_INC    4
+#if (ARC_QJS_FUSION_MASK) & ~7
+#error "ARC_QJS_FUSION_MASK must be a combination of 1, 2 and 4"
+#endif
+
 #define STRINGIFY_(x) #x
 #define STRINGIFY(x)  STRINGIFY_(x)
 
@@ -437,6 +465,9 @@ struct JSRuntime {
     void *user_opaque;
     void *libc_opaque;
     JSRuntimeFinalizerState *finalizers;
+#ifdef ARC_QJS_FUSION_STATS
+    JSArcFusionStats arc_fusion_stats;
+#endif
 };
 
 typedef struct JSStackFrame {
@@ -2413,6 +2444,10 @@ static inline bool js_check_stack_overflow(JSRuntime *rt, size_t alloca_size)
     return unlikely(sp < rt->stack_limit);
 }
 
+#ifdef ARC_QJS_FUSION_STATS
+static void arc_fusion_track(JSRuntime *rt, bool add);
+#endif
+
 JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
 {
     JSRuntime *rt;
@@ -2477,6 +2512,9 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
 
     rt->current_exception = JS_UNINITIALIZED;
 
+#ifdef ARC_QJS_FUSION_STATS
+    arc_fusion_track(rt, true);
+#endif
     return rt;
  fail:
     JS_FreeRuntime(rt);
@@ -2742,12 +2780,93 @@ void JS_SetRuntimeInfo(JSRuntime *rt, const char *s)
         rt->rt_info = s;
 }
 
+#ifdef ARC_QJS_FUSION_STATS
+void JS_GetArcFusionStats(JSRuntime *rt, JSArcFusionStats *stats)
+{
+    *stats = rt->arc_fusion_stats;
+    stats->mask = ARC_QJS_FUSION_MASK;
+}
+
+static void arc_fusion_report(JSRuntime *rt)
+{
+    const JSArcFusionStats *s = &rt->arc_fusion_stats;
+    int i;
+    fprintf(stderr, "[arc-fusion] rt=%p mask=%d", (void *)rt,
+            ARC_QJS_FUSION_MASK);
+    for (i = 0; i < 3; i++) {
+        fprintf(stderr, " F%d matched=%llu fused=%llu skipped=%llu", i + 1,
+                (unsigned long long)s->matched[i],
+                (unsigned long long)s->fused[i],
+                (unsigned long long)s->skipped[i]);
+    }
+    fputc('\n', stderr);
+}
+
+/* A host that leaves through exit() never reaches JS_FreeRuntime, so with
+   ARC_QJS_FUSION_REPORT set the runtimes still alive are reported at exit. */
+#define ARC_FUSION_MAX_LIVE 64
+static JSRuntime *arc_fusion_live_rt[ARC_FUSION_MAX_LIVE];
+#if JS_HAVE_THREADS
+static js_once_t arc_fusion_once = JS_ONCE_INIT;
+static js_mutex_t arc_fusion_mutex;
+#else
+static bool arc_fusion_inited;
+#endif
+
+static void arc_fusion_report_live(void)
+{
+    int i;
+    for (i = 0; i < ARC_FUSION_MAX_LIVE; i++) {
+        if (arc_fusion_live_rt[i])
+            arc_fusion_report(arc_fusion_live_rt[i]);
+    }
+}
+
+static void arc_fusion_track_init(void)
+{
+#if JS_HAVE_THREADS
+    js_mutex_init(&arc_fusion_mutex);
+#endif
+    atexit(arc_fusion_report_live);
+}
+
+static void arc_fusion_track(JSRuntime *rt, bool add)
+{
+    int i;
+    if (!getenv("ARC_QJS_FUSION_REPORT"))
+        return;
+#if JS_HAVE_THREADS
+    js_once(&arc_fusion_once, arc_fusion_track_init);
+    js_mutex_lock(&arc_fusion_mutex);
+#else
+    if (!arc_fusion_inited) {
+        arc_fusion_inited = true;
+        arc_fusion_track_init();
+    }
+#endif
+    for (i = 0; i < ARC_FUSION_MAX_LIVE; i++) {
+        if (arc_fusion_live_rt[i] == (add ? NULL : rt)) {
+            arc_fusion_live_rt[i] = add ? rt : NULL;
+            break;
+        }
+    }
+#if JS_HAVE_THREADS
+    js_mutex_unlock(&arc_fusion_mutex);
+#endif
+}
+#endif
+
 void JS_FreeRuntime(JSRuntime *rt)
 {
     struct list_head *el, *el1;
     bool leak = false;
     int i;
 
+#ifdef ARC_QJS_FUSION_STATS
+    if (getenv("ARC_QJS_FUSION_REPORT"))
+        arc_fusion_report(rt);
+    arc_fusion_track(rt, false);
+#endif
     js_co_free_runtime(rt);
     rt->in_free = true;
     JS_FreeValueRT(rt, rt->current_exception);
@@ -18193,6 +18312,104 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                            argc, argv, flags, NULL);
 }
 
+#ifdef ARC_QJS_FUSION_STATS
+#define ARC_FUSION_COUNT(what, rule, n) (rt->arc_fusion_stats.what[rule] += (n))
+/* Diagnostic builds also trap a lookahead that would leave the function. */
+#define ARC_FUSION_IN_CODE(n)                                           \
+    do {                                                                \
+        if (pc + (n) > b->byte_code_buf + b->byte_code_len)             \
+            abort();                                                    \
+    } while (0)
+#else
+#define ARC_FUSION_COUNT(what, rule, n) ((void)0)
+#define ARC_FUSION_IN_CODE(n) ((void)0)
+#endif
+
+#if ARC_QJS_FUSION_MASK
+/* Step tracing has to list every instruction, so fusion stands down while
+   JS_DUMP_BYTECODE_STEP is set. The flag is read at each candidate because
+   the host can change it between any two instructions. */
+static inline bool arc_fusion_live(JSRuntime *rt)
+{
+#ifdef ENABLE_DUMPS
+    return !check_dump_flag(rt, JS_DUMP_BYTECODE_STEP);
+#else
+    (void)rt;
+    return true;
+#endif
+}
+#endif
+
+#if ARC_QJS_FUSION_MASK & ARC_QJS_FUSE_FIELD
+/* Returns the slot of the own data property 'atom' of 'recv', or NULL when
+   the ordinary get_field has to run: a receiver that is not an object, a
+   property that is missing or inherited (which is all a Proxy ever shows
+   here), an accessor, or a var-ref or lazily initialized slot. Nothing in
+   here allocates or calls out, so the receiver stays borrowed from the
+   local for the whole lookup. */
+static inline JSValue *arc_own_data_field(JSValueConst recv, JSAtom atom)
+{
+    JSProperty *pr;
+    JSShapeProperty *prs;
+
+    if (JS_VALUE_GET_TAG(recv) != JS_TAG_OBJECT)
+        return NULL;
+    prs = find_own_property(&pr, JS_VALUE_GET_OBJ(recv), atom);
+    if (!prs || (prs->flags & JS_PROP_TMASK))
+        return NULL;
+    return &pr->u.value;
+}
+
+#define ARC_PUSH_LOCAL(local)                                           \
+    do {                                                                \
+        JSValue *field_;                                                \
+        ARC_FUSION_IN_CODE(1);                                          \
+        if (*pc == OP_get_field && arc_fusion_live(rt)) {               \
+            ARC_FUSION_IN_CODE(5);                                      \
+            ARC_FUSION_COUNT(matched, 0, 1);                            \
+            field_ = arc_own_data_field(local, get_u32(pc + 1));        \
+            if (field_) {                                               \
+                ARC_FUSION_COUNT(fused, 0, 1);                          \
+                ARC_FUSION_COUNT(skipped, 0, 1);                        \
+                pc += 5;                                                \
+                *sp++ = js_dup(*field_);                                \
+                break;                                                  \
+            }                                                           \
+        }                                                               \
+        *sp++ = js_dup(local);                                          \
+    } while (0)
+#else
+#define ARC_PUSH_LOCAL(local) (*sp++ = js_dup(local))
+#endif
+
+#if ARC_QJS_FUSION_MASK & ARC_QJS_FUSE_BRANCH
+/* Both operands are int32, so nothing needs freeing. The branch keeps the
+   one interrupt poll that if_false8 makes on either path. */
+#define ARC_BRANCH_ON_INT_CMP(test)                                     \
+    ARC_FUSION_IN_CODE(1);                                              \
+    if (*pc == OP_if_false8 && arc_fusion_live(rt)) {                   \
+        ARC_FUSION_IN_CODE(2);                                          \
+        ARC_FUSION_COUNT(matched, 1, 1);                                \
+        ARC_FUSION_COUNT(fused, 1, 1);                                  \
+        ARC_FUSION_COUNT(skipped, 1, 1);                                \
+        sp -= 2;                                                        \
+        pc += (test) ? 2 : 1 + (int8_t)pc[1];                           \
+        if (unlikely(js_poll_interrupts(ctx)))                          \
+            goto exception;                                             \
+        BREAK;                                                          \
+    }
+#ifdef ARC_QJS_FUSION_STATS
+#define ARC_BRANCH_NOT_INT_CMP()                                        \
+    if (*pc == OP_if_false8 && arc_fusion_live(rt))                     \
+        ARC_FUSION_COUNT(matched, 1, 1)
+#else
+#define ARC_BRANCH_NOT_INT_CMP() ((void)0)
+#endif
+#else
+#define ARC_BRANCH_ON_INT_CMP(test)
+#define ARC_BRANCH_NOT_INT_CMP() ((void)0)
+#endif
+
 /* A typed private parameter replaces the prototype's tagged-pointer token. */
 static JSValue js_co_interpret(JSContext *caller_ctx, JSValueConst func_obj,
     JSValueConst this_obj, JSValueConst new_target, int argc,
@@ -19149,7 +19366,12 @@ static JSValue js_co_interpret(JSContext *caller_ctx, JSValueConst func_obj,
             }
             BREAK;
 
-        CASE(OP_get_loc8): *sp++ = js_dup(var_buf[*pc++]); BREAK;
+        CASE(OP_get_loc8):
+            {
+                int idx = *pc++;
+                ARC_PUSH_LOCAL(var_buf[idx]);
+            }
+            BREAK;
         CASE(OP_put_loc8): set_value(ctx, &var_buf[*pc++], *--sp); BREAK;
         CASE(OP_set_loc8): set_value(ctx, &var_buf[*pc++], js_dup(sp[-1])); BREAK;
 
@@ -19161,10 +19383,10 @@ static JSValue js_co_interpret(JSContext *caller_ctx, JSValueConst func_obj,
             *sp++ = js_dup(var_buf[1]);
             BREAK;
 
-        CASE(OP_get_loc0): *sp++ = js_dup(var_buf[0]); BREAK;
-        CASE(OP_get_loc1): *sp++ = js_dup(var_buf[1]); BREAK;
-        CASE(OP_get_loc2): *sp++ = js_dup(var_buf[2]); BREAK;
-        CASE(OP_get_loc3): *sp++ = js_dup(var_buf[3]); BREAK;
+        CASE(OP_get_loc0): ARC_PUSH_LOCAL(var_buf[0]); BREAK;
+        CASE(OP_get_loc1): ARC_PUSH_LOCAL(var_buf[1]); BREAK;
+        CASE(OP_get_loc2): ARC_PUSH_LOCAL(var_buf[2]); BREAK;
+        CASE(OP_get_loc3): ARC_PUSH_LOCAL(var_buf[3]); BREAK;
         CASE(OP_put_loc0): set_value(ctx, &var_buf[0], *--sp); BREAK;
         CASE(OP_put_loc1): set_value(ctx, &var_buf[1], *--sp); BREAK;
         CASE(OP_put_loc2): set_value(ctx, &var_buf[2], *--sp); BREAK;
@@ -19285,8 +19507,32 @@ static JSValue js_co_interpret(JSContext *caller_ctx, JSValueConst func_obj,
                                                          false);
                     goto exception;
                 }
+#if ARC_QJS_FUSION_MASK & ARC_QJS_FUSE_INC
+                /* The check above already proved the local initialized, which
+                   is all the skipped put_loc_check would test. Overflow,
+                   non-int32 values and a result that is used stay unfused. */
+                ARC_FUSION_IN_CODE(1);
+                if (pc[0] == OP_post_inc && pc[1] == OP_put_loc_check &&
+                    get_u16(pc + 2) == idx && pc[4] == OP_drop &&
+                    arc_fusion_live(rt)) {
+                    ARC_FUSION_IN_CODE(5);
+                    ARC_FUSION_COUNT(matched, 2, 1);
+                    if (JS_VALUE_GET_TAG(var_buf[idx]) == JS_TAG_INT &&
+                        JS_VALUE_GET_INT(var_buf[idx]) != INT32_MAX) {
+                        ARC_FUSION_COUNT(fused, 2, 1);
+                        ARC_FUSION_COUNT(skipped, 2, 3);
+                        var_buf[idx] = js_int32(JS_VALUE_GET_INT(var_buf[idx]) + 1);
+                        pc += 5;
+                        BREAK;
+                    }
+                }
+#endif
+#if ARC_QJS_FUSION_MASK & ARC_QJS_FUSE_FIELD
+                ARC_PUSH_LOCAL(var_buf[idx]);
+#else
                 sp[0] = js_dup(var_buf[idx]);
                 sp++;
+#endif
             }
             BREAK;
         CASE(OP_put_loc_check):
@@ -20861,9 +21107,11 @@ static JSValue js_co_interpret(JSContext *caller_ctx, JSValueConst func_obj,
                 op1 = sp[-2];                             \
                 op2 = sp[-1];                                   \
                 if (likely(JS_VALUE_IS_BOTH_INT(op1, op2))) {           \
+                    ARC_BRANCH_ON_INT_CMP(JS_VALUE_GET_INT(op1) binary_op JS_VALUE_GET_INT(op2)) \
                     sp[-2] = js_bool(JS_VALUE_GET_INT(op1) binary_op JS_VALUE_GET_INT(op2)); \
                     sp--;                                               \
                 } else {                                                \
+                    ARC_BRANCH_NOT_INT_CMP();                           \
                     sf->cur_pc = pc;                                    \
                     if (slow_call)                                      \
                         goto exception;                                 \
