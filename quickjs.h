@@ -515,19 +515,6 @@ JS_EXTERN void JS_SetRuntimeInfo(JSRuntime *rt, const char *info);
 JS_EXTERN void JS_SetMemoryLimit(JSRuntime *rt, size_t limit);
 JS_EXTERN void JS_SetDumpFlags(JSRuntime *rt, uint64_t flags);
 JS_EXTERN uint64_t JS_GetDumpFlags(JSRuntime *rt);
-#ifdef ARC_QJS_FUSION_STATS
-/* Diagnostic builds only: per-runtime counters of the Arc instruction fusion
-   rules. Index 0, 1, 2 is the rule behind ARC_QJS_FUSION_MASK bit 1, 2, 4.
-   With ARC_QJS_FUSION_REPORT set in the environment, JS_FreeRuntime prints
-   the same counters to stderr. */
-typedef struct JSArcFusionStats {
-    int mask;             /* ARC_QJS_FUSION_MASK the library was built with */
-    uint64_t matched[3];  /* opcode pattern present while tracing was off */
-    uint64_t fused[3];    /* runtime checks passed, run as one step */
-    uint64_t skipped[3];  /* bytecode dispatches those fusions saved */
-} JSArcFusionStats;
-JS_EXTERN void JS_GetArcFusionStats(JSRuntime *rt, JSArcFusionStats *stats);
-#endif
 JS_EXTERN size_t JS_GetGCThreshold(JSRuntime *rt);
 JS_EXTERN void JS_SetGCThreshold(JSRuntime *rt, size_t gc_threshold);
 /* use 0 to disable maximum stack size check */

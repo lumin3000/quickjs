@@ -41,8 +41,6 @@ xoption(QJS_ENABLE_MSAN "Enable MemorySanitizer (MSan)" OFF)
 xoption(QJS_ENABLE_TSAN "Enable ThreadSanitizer (TSan)" OFF)
 xoption(QJS_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer (UBSan)" OFF)
 xoption(QJS_ENABLE_GC_STRESS "Force a full GC before every allocation (GC stress test)" OFF)
-set(ARC_QJS_FUSION_MASK "0" CACHE STRING "Arc instruction fusion rules, a sum of: 1 local field read, 2 int compare and branch, 4 discarded i++ (0 = off, 7 = all)")
-xoption(ARC_QJS_FUSION_STATS "Count Arc instruction fusion matches per runtime (diagnostic builds only)" OFF)
 
 # Used to properly define JS_LIBC_EXTERN.
 add_compile_definitions(QUICKJS_NG_BUILD)
@@ -251,20 +249,6 @@ endif()
 if(QJS_ENABLE_GC_STRESS)
 message(STATUS "Building with GC stress (FORCE_GC_AT_MALLOC)")
 add_compile_definitions(FORCE_GC_AT_MALLOC)
-endif()
-
-# Arc instruction fusion (see the comment at the top of quickjs.c). With the
-# default 0 no definition is passed and quickjs.c compiles as it did before.
-if(NOT ARC_QJS_FUSION_MASK MATCHES "^[0-7]$")
-    message(FATAL_ERROR "ARC_QJS_FUSION_MASK must be 0..7, got '${ARC_QJS_FUSION_MASK}'")
-endif()
-if(NOT ARC_QJS_FUSION_MASK STREQUAL "0")
-    message(STATUS "Building with Arc instruction fusion mask ${ARC_QJS_FUSION_MASK}")
-    add_compile_definitions(ARC_QJS_FUSION_MASK=${ARC_QJS_FUSION_MASK})
-endif()
-if(ARC_QJS_FUSION_STATS)
-    message(STATUS "Building with Arc instruction fusion counters")
-    add_compile_definitions(ARC_QJS_FUSION_STATS)
 endif()
 
 
